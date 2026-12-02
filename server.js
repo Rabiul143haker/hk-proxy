@@ -1,106 +1,166 @@
 const http = require('http');
 const { Readable } = require('stream');
-const { pipeline } = require('stream/promises');
 
 const PORT = process.env.PORT || 3000;
+
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const DALVIK_UA =
+  'Dalvik/2.1.0 (Linux; U; Android 10; SM-G975F Build/QP1A.190711.020)';
+
+function isAllowedTarget(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(u.protocol)) return false;
+    const h = u.hostname.toLowerCase();
+    if (
+      h === 'localhost' ||
+      h === '::1' ||
+      h === '0.0.0.0' ||
+      h.startsWith('127.') ||
+      h.startsWith('169.254.')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pickUserAgent(targetUrl, customUa) {
+  if (customUa && customUa.trim()) return customUa.trim();
+  try {
+    const host = new URL(targetUrl).hostname.toLowerCase();
+    // pishow.tv সার্ভারের জন্য অটো Android Dalvik User-Agent
+    if (host.includes('pishow.tv')) return DALVIK_UA;
+  } catch {}
+  return DEFAULT_UA;
+}
+
+function makeProxyLink(proxyOrigin, targetUrl, customUa, customRef) {
+  let out = `${proxyOrigin}/?url=${encodeURIComponent(targetUrl)}`;
+  if (customUa) out += `&ua=${encodeURIComponent(customUa)}`;
+  if (customRef) out += `&ref=${encodeURIComponent(customRef)}`;
+  return out;
+}
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
-    return res.end();
+    res.end();
+    return;
   }
 
   const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const rawUrl = reqUrl.searchParams.get('url') || '';
-  if (!rawUrl) {
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    return res.end('HK Sports Proxy Ready');
+  const target = reqUrl.searchParams.get('url');
+
+  if (!target) {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('HK Sports Proxy Ready');
+    return;
   }
 
-  const target = rawUrl.trim().split('#')[0].trim();
-  if (!/^https?:\/\//i.test(target)) {
-    res.writeHead(400, { 'Content-Type': 'text/plain' });
-    return res.end('Invalid URL');
+  if (!isAllowedTarget(target)) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Invalid URL');
+    return;
+  }
+
+  const customUa = reqUrl.searchParams.get('ua') || '';
+  const customRef = reqUrl.searchParams.get('ref') || '';
+  const ua = pickUserAgent(target, customUa);
+
+  const headers = { 'User-Agent': ua };
+  if (customRef) {
+    headers['Referer'] = customRef;
+    try {
+      headers['Origin'] = new URL(customRef).origin;
+    } catch {}
+  }
+  if (req.headers.range) {
+    headers['Range'] = req.headers.range;
   }
 
   try {
-    const parsed = new URL(target);
-    let referer = `${parsed.protocol}//${parsed.host}/`;
-    if (target.includes('hridoytv') || target.includes('workers.dev')) {
-      referer = 'https://hridoytv.pages.dev/';
-    }
+    const upstream = await fetch(target, {
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
 
-    const headers = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      'Accept': '*/*',
-      'Origin': referer.replace(/\/$/, ''),
-      'Referer': referer,
-    };
-    if (req.headers.range) headers['Range'] = req.headers.range;
-
-    const upstream = await fetch(target, { headers, redirect: 'follow' });
-    const ct = upstream.headers.get('content-type') || '';
+    const ct = (upstream.headers.get('content-type') || '').toLowerCase();
     const finalUrl = upstream.url || target;
-    const isM3u8 =
-      finalUrl.toLowerCase().includes('.m3u8') ||
-      target.toLowerCase().includes('.m3u8') ||
-      ct.toLowerCase().includes('mpegurl');
+    const isM3u8 = finalUrl.includes('.m3u8') || ct.includes('mpegurl');
 
-    if (isM3u8) {
+    if (isM3u8 && req.method !== 'HEAD') {
       const text = await upstream.text();
-      const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
-      const selfBase = `${proto}://${req.headers.host}/?url=`;
+      const proto =
+        (req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'https';
+      const proxyOrigin = `${proto}://${req.headers.host}`;
 
       const rewritten = text
-        .split('\n')
+        .split(/\r?\n/)
         .map((line) => {
           const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#')) {
-            if (trimmed.includes('URI="')) {
-              return trimmed.replace(/URI="([^"]+)"/, (_m, uri) => {
-                const abs = uri.startsWith('http') ? uri : new URL(uri, finalUrl).toString();
-                return `URI="${selfBase}${encodeURIComponent(abs)}"`;
-              });
-            }
+          if (!trimmed) return line;
+          if (trimmed.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/gi, (m, uri) => {
+              try {
+                const abs = new URL(uri, finalUrl).href;
+                return `URI="${makeProxyLink(proxyOrigin, abs, customUa, customRef)}"`;
+              } catch {
+                return m;
+              }
+            });
+          }
+          try {
+            const abs = new URL(trimmed, finalUrl).href;
+            return makeProxyLink(proxyOrigin, abs, customUa, customRef);
+          } catch {
             return line;
           }
-          const abs = trimmed.startsWith('http') ? trimmed : new URL(trimmed, finalUrl).toString();
-          return `${selfBase}${encodeURIComponent(abs)}`;
         })
         .join('\n');
 
       res.writeHead(upstream.status, {
-        'Content-Type': 'application/vnd.apple.mpegurl',
-        'Cache-Control': 'no-store',
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
       });
-      return res.end(rewritten);
+      res.end(rewritten);
+      return;
     }
 
-    const outHeaders = { 'Cache-Control': 'no-store' };
-    if (ct) outHeaders['Content-Type'] = ct;
-    const cl = upstream.headers.get('content-length');
-    if (cl) outHeaders['Content-Length'] = cl;
-    const cr = upstream.headers.get('content-range');
-    if (cr) outHeaders['Content-Range'] = cr;
+    const passHeaders = {};
+    for (const h of [
+      'content-type',
+      'content-length',
+      'content-range',
+      'accept-ranges',
+    ]) {
+      const v = upstream.headers.get(h);
+      if (v) passHeaders[h] = v;
+    }
 
-    res.writeHead(upstream.status, outHeaders);
-    if (!upstream.body) return res.end();
-
-    await pipeline(Readable.fromWeb(upstream.body), res);
+    res.writeHead(upstream.status, passHeaders);
+    if (req.method !== 'HEAD' && upstream.body) {
+      Readable.fromWeb(upstream.body).pipe(res);
+    } else {
+      res.end();
+    }
   } catch (err) {
     if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'text/plain' });
-      res.end(err && err.message ? err.message : 'Proxy Error');
-    } else {
-      res.destroy();
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
     }
+    res.end('Proxy Error: ' + err.message);
   }
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('Proxy running on port', PORT);
+  console.log(`HK Sports Proxy running on port ${PORT}`);
 });
